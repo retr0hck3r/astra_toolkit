@@ -81,7 +81,7 @@ enable_internet_repos() {
 mount_iso_simple() {
     local manual_iso
     manual_iso=$(whiptail --title "Подключение репозитория" \
-                          --inputbox "Введите путь к ISO-файлу (или оставьте пустым для автопоиска CD-ROM):" \
+                          --inputbox "Введите путь к ISO-файлу/устройству (или оставьте пустым для автопоиска CD-ROM/USB):" \
                           10 60 \
                           3>&1 1>&2 2>&3)
                           
@@ -104,13 +104,55 @@ mount_iso_simple() {
         local is_auto=0
         if [[ -z "$manual_iso" ]]; then
             is_auto=1
-            CD_DEV=$(lsblk -do NAME,TYPE | grep -E "rom|cd" | awk '{print "/dev/"$1}' | head -n 1)
-            if [[ -z "$CD_DEV" ]]; then
-                log_err "Устройство CD-ROM не найдено в системе."
+            
+            local dev_to_mount=""
+            
+            # 1. Попытка поиска физического CD-ROM
+            CD_DEV=$(lsblk -do NAME,TYPE 2>/dev/null | grep -E "rom|cd" | awk '{print "/dev/"$1}' | head -n 1)
+            if [[ -n "$CD_DEV" ]]; then
+                # Временно монтируем для проверки структуры репозитория
+                if mount -o ro "$CD_DEV" /mnt 2>/dev/null; then
+                    if [[ -d "/mnt/dists" && -d "/mnt/pool" ]]; then
+                        dev_to_mount="$CD_DEV"
+                    fi
+                    umount /mnt 2>/dev/null
+                fi
+            fi
+            
+            # 2. Попытка поиска на съемных/USB накопителях
+            if [[ -z "$dev_to_mount" ]]; then
+                local lsblk_out
+                lsblk_out=$(lsblk -lnpo NAME,TYPE,RM,TRAN 2>/dev/null || lsblk -lnpo NAME,TYPE,RM 2>/dev/null)
+                while read -r name type rm tran; do
+                    [[ "$type" != "part" ]] && continue
+                    # Пропускаем CD-ROM в этом цикле
+                    [[ "$name" == *"/sr"* || "$name" == *"/cdrom"* ]] && continue
+                    
+                    if [[ "$rm" == "1" || "$tran" == "usb" ]]; then
+                        if mount -o ro "$name" /mnt 2>/dev/null; then
+                            if [[ -d "/mnt/dists" && -d "/mnt/pool" ]]; then
+                                dev_to_mount="$name"
+                                umount /mnt 2>/dev/null
+                                break
+                            fi
+                            umount /mnt 2>/dev/null
+                        fi
+                    fi
+                done <<< "$lsblk_out"
+            fi
+            
+            # 3. Резервный вариант: если ничего с нужной структурой не найдено, но CD-ROM есть - используем его
+            if [[ -z "$dev_to_mount" && -n "$CD_DEV" ]]; then
+                dev_to_mount="$CD_DEV"
+            fi
+            
+            if [[ -z "$dev_to_mount" ]]; then
+                log_err "Устройство CD-ROM или установочная флешка не найдены в системе."
                 echo "error_cd" > /tmp/repo_status
                 return 1
             fi
-            manual_iso="$CD_DEV"
+            
+            manual_iso="$dev_to_mount"
             log_info "Автоматически найдено устройство: $manual_iso"
         else
             if [[ ! -e "$manual_iso" ]]; then
@@ -194,7 +236,7 @@ mount_iso_simple() {
     if [ "$status" = "success" ]; then
         whiptail --title "Успех" --msgbox "Локальный репозиторий успешно подключен!\nСетевые репозитории временно отключены.\n\nЛог сохранен в: $LOG_FILE" 12 65
     elif [ "$status" = "error_cd" ] || [ "$status" = "error_auto_mount" ]; then
-        whiptail --title "Ошибка" --msgbox "Ошибка: Штатный диск Astra Linux не найден автоматически в устройстве CD-ROM. Вставьте диск или укажите путь к ISO-образу вручную." 10 70
+        whiptail --title "Ошибка" --msgbox "Ошибка: Штатный диск Astra Linux или установочная флешка не найдены автоматически. Вставьте диск/флешку или укажите путь к ISO-образу / устройству вручную." 10 70
     elif [ "$status" = "error_path" ]; then
         whiptail --title "Ошибка" --msgbox "Ошибка: Указанный файл или устройство не найдено." 8 58
     elif [ "$status" = "error_mount" ]; then
